@@ -741,6 +741,7 @@ def _load_kompress_onnx(
         tokenizer = _load_modernbert_tokenizer(AutoTokenizer, allow_download=allow_download)
 
         _kompress_cache[model_id] = (model, tokenizer, backend)
+        _record_kompress_activity()
         logger.info("Kompress ONNX loaded: %s backend=%s", model_id, backend)
         return model, tokenizer, backend
 
@@ -904,6 +905,7 @@ def _load_kompress_pytorch(
         _validate_pytorch_device(model, tokenizer, device)
 
         _kompress_cache[model_id] = (model, tokenizer, "pytorch")
+        _record_kompress_activity()
         logger.info("Kompress PyTorch loaded on %s (%s)", device, model_id)
         return model, tokenizer, "pytorch"
 
@@ -956,6 +958,7 @@ def _load_kompress(
     Models are cached by model_id — multiple models can coexist.
     """
     if model_id in _kompress_cache:
+        _record_kompress_activity()
         return _kompress_cache[model_id]
 
     backend = _selected_backend()
@@ -1007,12 +1010,58 @@ def _load_kompress(
     )
 
 
+_last_kompress_active_time: float = 0.0
+
+
+def _record_kompress_activity() -> None:
+    """Record that Kompress performed work or was accessed."""
+    global _last_kompress_active_time
+    _last_kompress_active_time = time.monotonic()
+
+
+def get_last_kompress_active_time() -> float:
+    """Return the monotonic timestamp of the last Kompress activity."""
+    return _last_kompress_active_time
+
+
+def check_kompress_idle_unload(idle_timeout_seconds: float) -> bool:
+    """Check if Kompress has been idle longer than idle_timeout_seconds and unload it.
+
+    Returns True if the model was unloaded, False otherwise.
+    """
+    global _last_kompress_active_time
+    with _kompress_lock:
+        if not _kompress_cache or _last_kompress_active_time <= 0:
+            return False
+        elapsed = time.monotonic() - _last_kompress_active_time
+        if elapsed >= idle_timeout_seconds:
+            _last_kompress_active_time = 0.0
+            should_unload = True
+        else:
+            should_unload = False
+
+    if should_unload:
+        logger.info(
+            "Kompress idle for %.1fs (> %.1fs); unloading model from RAM ...",
+            elapsed,
+            idle_timeout_seconds,
+        )
+        print(
+            f"[HEADROOM] Kompress inactivo por {elapsed:.0f}s (> {idle_timeout_seconds:.0f}s). Liberando modelo de memoria RAM y ejecutando malloc_trim...",
+            flush=True,
+        )
+        unload_kompress_model()
+        return True
+    return False
+
+
 def unload_kompress_model(model_id: str | None = None) -> bool:
     """Unload Kompress model(s) to free memory.
 
     Args:
         model_id: Specific model to unload. If None, unloads all cached models.
     """
+    global _last_kompress_active_time
     with _kompress_lock:
         if model_id is not None:
             if model_id in _kompress_cache:
@@ -1023,6 +1072,8 @@ def unload_kompress_model(model_id: str | None = None) -> bool:
             _kompress_cache.clear()
         else:
             return False
+        if not _kompress_cache:
+            _last_kompress_active_time = 0.0
 
     try:
         import torch

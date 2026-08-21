@@ -2681,6 +2681,24 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     app.state.periodic_malloc_trim_task = asyncio.create_task(
                         trim_periodically(config.malloc_trim_interval_seconds)
                     )
+
+                kompress_idle_timeout = _get_env_float("HEADROOM_KOMPRESS_IDLE_TIMEOUT", 0.0)
+                if kompress_idle_timeout > 0:
+                    async def _kompress_idle_watcher(timeout_s: float):
+                        poll_interval = min(15.0, max(1.0, timeout_s / 4))
+                        while True:
+                            try:
+                                await asyncio.sleep(poll_interval)
+                                from headroom.transforms.kompress_compressor import check_kompress_idle_unload
+                                check_kompress_idle_unload(timeout_s)
+                            except asyncio.CancelledError:
+                                break
+                            except Exception as _ex:
+                                logger.debug("kompress idle check error: %s", _ex)
+
+                    app.state.kompress_idle_task = asyncio.create_task(
+                        _kompress_idle_watcher(kompress_idle_timeout)
+                    )
                 if proxy.usage_reporter:
                     await proxy.usage_reporter.start(proxy)
                 if proxy.traffic_learner:
@@ -2749,6 +2767,16 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     timeout=3.0,
                 )
                 app.state.periodic_malloc_trim_task = None
+
+            kompress_idle_task = getattr(app.state, "kompress_idle_task", None)
+            if kompress_idle_task is not None:
+                kompress_idle_task.cancel()
+                await _timed(
+                    asyncio.gather(kompress_idle_task, return_exceptions=True),
+                    label="kompress_idle.stop",
+                    timeout=3.0,
+                )
+                app.state.kompress_idle_task = None
 
             if _cc_reconciler is not None:
                 await _timed(_cc_reconciler.stop(), label="cc_reconciler.stop", timeout=3.0)
@@ -3388,7 +3416,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         auth = str(headers.get("authorization") or "")
         if auth.lower().startswith("bearer "):
             return auth[7:].strip() or None
-        raw = headers.get("x-headroom-proxy-token")
+        raw = headers.get("x-headroom-proxy-token") or headers.get("x-headroom-token")
         return str(raw) if raw else None
 
     @app.middleware("http")

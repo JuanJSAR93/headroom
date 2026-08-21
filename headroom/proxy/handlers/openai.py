@@ -9450,6 +9450,33 @@ class OpenAIHandlerMixin:
                 )
             )
 
+            try:
+                import os as _os
+                import sys as _sys
+                import json as _json
+                _log_payloads = _os.environ.get("HEADROOM_LOG_PAYLOADS", "false").strip().lower() in ("1", "true", "yes", "on")
+                if _log_payloads:
+                    print(
+                        "\n"
+                        "==================== [HEADROOM MESSAGE PROCESSED] ====================\n"
+                        f"Model: {model} | Tokens: {tokens_before} -> {tokens_after} (Ahorro: {tokens_saved} tokens)\n"
+                        f"Transformaciones aplicadas: {result.transforms_applied}\n"
+                        "--- [1] MENSAJE RECIBIDO (ORIGINAL) ---\n"
+                        f"{_json.dumps(messages, ensure_ascii=False, indent=2)}\n"
+                        "--- [2] MENSAJE COMPRIMIDO (ENVIADO AL LLM) ---\n"
+                        f"{_json.dumps(result.messages, ensure_ascii=False, indent=2)}\n"
+                        "======================================================================\n",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[HEADROOM] event=compress model={model} tokens_before={tokens_before} tokens_after={tokens_after} saved={tokens_saved} transforms={result.transforms_applied}",
+                        flush=True,
+                    )
+                _sys.stdout.flush()
+            except Exception as _log_err:
+                print(f"[HEADROOM LOG ERROR]: {_log_err}", flush=True)
+
             return JSONResponse(
                 {
                     "messages": result.messages,
