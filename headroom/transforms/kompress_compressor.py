@@ -1822,6 +1822,7 @@ class KompressCompressor(Transform):
             # A real inference landed — clear the strike count so only CONSECUTIVE
             # failures can reach the latch.
             self._inference_failures = 0
+            _record_kompress_activity()
             return result
 
         except KompressModelNotCached:
@@ -2228,6 +2229,7 @@ class KompressCompressor(Transform):
                 inference_ms,
                 total_saved,
             )
+        _record_kompress_activity()
         return final
 
     def _should_batch_single_content(self, model: Any, backend: str) -> bool:
