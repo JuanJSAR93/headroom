@@ -1249,6 +1249,19 @@ def ensure_background_prefetch(model_id: str = HF_MODEL_ID) -> bool:
         return True
 
 
+def is_kompress_cached_locally(model_id: str = HF_MODEL_ID) -> bool:
+    """Return True if Kompress model weights are cached on the local disk."""
+    if model_id in _kompress_cache:
+        return True
+    for filename in _onnx_filename_candidates():
+        try:
+            hf_hub_download_local_first(model_id, filename, allow_network=False)
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def warm_kompress_model(
     model_id: str = HF_MODEL_ID,
     device: str = "cpu",
@@ -1477,12 +1490,8 @@ class KompressCompressor(Transform):
         return time.perf_counter() - started
 
     def is_ready(self) -> bool:
-        """True if the model is loaded so :meth:`compress` won't touch the network.
-
-        A plain cache-membership check — no lock, no I/O — safe to call on the
-        hot request path to decide whether to run the deep compressor or skip it.
-        """
-        return self.config.model_id in _kompress_cache
+        """True if the model is loaded in RAM or cached on disk ready to load."""
+        return self.config.model_id in _kompress_cache or is_kompress_cached_locally(self.config.model_id)
 
     def ready_backend(self) -> str | None:
         """Return the cached backend without triggering a load."""
