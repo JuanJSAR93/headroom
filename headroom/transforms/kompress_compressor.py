@@ -1055,6 +1055,41 @@ def check_kompress_idle_unload(idle_timeout_seconds: float) -> bool:
     return False
 
 
+def get_kompress_idle_status(idle_timeout_seconds: float = 0.0) -> dict[str, Any]:
+    """Return current idle timeout and memory status without resetting any timer."""
+    with _kompress_lock:
+        is_loaded = bool(_kompress_cache)
+        last_active = _last_kompress_active_time
+
+    if not is_loaded:
+        return {
+            "loaded_in_ram": False,
+            "idle_timeout_seconds": idle_timeout_seconds,
+            "idle_seconds": None,
+            "remaining_seconds": None,
+            "status": "unloaded",
+        }
+
+    if last_active <= 0 or idle_timeout_seconds <= 0:
+        return {
+            "loaded_in_ram": True,
+            "idle_timeout_seconds": idle_timeout_seconds,
+            "idle_seconds": 0.0,
+            "remaining_seconds": None,
+            "status": "loaded_no_timeout",
+        }
+
+    idle_seconds = max(0.0, time.monotonic() - last_active)
+    remaining = max(0.0, idle_timeout_seconds - idle_seconds)
+    return {
+        "loaded_in_ram": True,
+        "idle_timeout_seconds": idle_timeout_seconds,
+        "idle_seconds": round(idle_seconds, 1),
+        "remaining_seconds": round(remaining, 1),
+        "status": "loaded_active" if remaining > 0 else "unloading",
+    }
+
+
 def unload_kompress_model(model_id: str | None = None) -> bool:
     """Unload Kompress model(s) to free memory.
 

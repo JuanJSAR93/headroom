@@ -2924,6 +2924,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
     def _health_checks() -> dict[str, dict[str, Any]]:
         kompress_enabled = _reconcile_kompress_health()
+        try:
+            from headroom.transforms.kompress_compressor import get_kompress_idle_status
+            kompress_idle_info = get_kompress_idle_status(_get_env_float("HEADROOM_KOMPRESS_IDLE_TIMEOUT", 0.0))
+        except Exception:
+            kompress_idle_info = {}
         memory_status = (
             proxy.memory_handler.health_status()
             if proxy.memory_handler
@@ -2974,6 +2979,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 ready=proxy.warmup.kompress.status == "loaded",
                 optional=True,
                 backend=proxy.warmup.kompress.info.get("backend", None),
+                idle=kompress_idle_info,
             ),
         }
 
@@ -3101,6 +3107,14 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         rust_core_error = getattr(app.state, "rust_core_error", None)
         if rust_core_error:
             payload["rust_core_error"] = rust_core_error
+
+        idle_timeout_env = _get_env_float("HEADROOM_KOMPRESS_IDLE_TIMEOUT", 0.0)
+        try:
+            from headroom.transforms.kompress_compressor import get_kompress_idle_status
+            payload["kompress_idle"] = get_kompress_idle_status(idle_timeout_env)
+        except Exception:
+            pass
+
         deployment_profile = os.environ.get("HEADROOM_DEPLOYMENT_PROFILE")
         if deployment_profile:
             payload["deployment"] = {
