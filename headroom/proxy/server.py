@@ -3761,6 +3761,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         app.state.startup_error = None
         app.state.periodic_toin_stats_task = None
         app.state.periodic_malloc_trim_task = None
+        app.state.kompress_idle_task = None
         app.state.orphan_watchdog_task = None
 
         try:
@@ -3777,6 +3778,28 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 if config.periodic_malloc_trim_enabled:
                     app.state.periodic_malloc_trim_task = asyncio.create_task(
                         trim_periodically(config.malloc_trim_interval_seconds)
+                    )
+                kompress_idle_timeout = _get_env_float("HEADROOM_KOMPRESS_IDLE_TIMEOUT", 0.0)
+                if kompress_idle_timeout > 0:
+
+                    async def _kompress_idle_watcher(timeout_s: float) -> None:
+                        poll_interval = min(15.0, max(1.0, timeout_s / 4))
+                        while True:
+                            try:
+                                await asyncio.sleep(poll_interval)
+                                from headroom.transforms.kompress_compressor import (
+                                    check_kompress_idle_unload,
+                                )
+
+                                check_kompress_idle_unload(timeout_s)
+                            except asyncio.CancelledError:
+                                break
+                            except Exception as exc:
+                                logger.debug("Kompress idle check error: %s", exc)
+
+                    app.state.kompress_idle_task = asyncio.create_task(
+                        _kompress_idle_watcher(kompress_idle_timeout),
+                        name="headroom-kompress-idle-watcher",
                     )
                 # Only wrap-spawned proxies carry the env marker; standalone
                 # `headroom proxy` and persistent installs never self-exit.
@@ -3857,6 +3880,16 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     timeout=3.0,
                 )
                 app.state.periodic_malloc_trim_task = None
+
+            kompress_idle_task = getattr(app.state, "kompress_idle_task", None)
+            if kompress_idle_task is not None:
+                kompress_idle_task.cancel()
+                await _timed(
+                    asyncio.gather(kompress_idle_task, return_exceptions=True),
+                    label="kompress_idle.stop",
+                    timeout=3.0,
+                )
+                app.state.kompress_idle_task = None
 
             orphan_watchdog_task = app.state.orphan_watchdog_task
             if orphan_watchdog_task is not None:
@@ -4029,6 +4062,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
         features = _redis_states()
         kompress_enabled = _reconcile_kompress_health()
+        kompress_idle_timeout = _get_env_float("HEADROOM_KOMPRESS_IDLE_TIMEOUT", 0.0)
         memory_status = (
             proxy.memory_handler.health_status()
             if proxy.memory_handler
@@ -4046,6 +4080,21 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         session_store_ready = session_store_enabled and all(
             v == "available" for v in features.values()
         )
+        kompress_health = _component_health(
+            enabled=kompress_enabled,
+            ready=proxy.warmup.kompress.status == "loaded",
+            optional=True,
+            backend=proxy.warmup.kompress.info.get("backend", None),
+            detail=_kompress_detail(),
+        )
+        if kompress_idle_timeout > 0:
+            try:
+                from headroom.transforms.kompress_compressor import get_kompress_idle_status
+
+                kompress_health["idle"] = get_kompress_idle_status(kompress_idle_timeout)
+            except Exception:
+                pass
+
         return {
             "startup": _component_health(
                 enabled=True,
@@ -4078,13 +4127,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 url=_upstream_check_cache["url"],
                 error=_upstream_check_cache["error"],
             ),
-            "kompress": _component_health(
-                enabled=kompress_enabled,
-                ready=proxy.warmup.kompress.status == "loaded",
-                optional=True,
-                backend=proxy.warmup.kompress.info.get("backend", None),
-                detail=_kompress_detail(),
-            ),
+            "kompress": kompress_health,
             "session_store": _component_health(
                 enabled=session_store_enabled,
                 ready=session_store_ready,
@@ -4230,6 +4273,14 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         rust_core_error = getattr(app.state, "rust_core_error", None)
         if rust_core_error:
             payload["rust_core_error"] = rust_core_error
+        kompress_idle_timeout = _get_env_float("HEADROOM_KOMPRESS_IDLE_TIMEOUT", 0.0)
+        if kompress_idle_timeout > 0:
+            try:
+                from headroom.transforms.kompress_compressor import get_kompress_idle_status
+
+                payload["kompress_idle"] = get_kompress_idle_status(kompress_idle_timeout)
+            except Exception:
+                pass
         deployment_profile = os.environ.get("HEADROOM_DEPLOYMENT_PROFILE")
         if deployment_profile:
             payload["deployment"] = {
@@ -7889,7 +7940,13 @@ if __name__ == "__main__":
         log_file=_get_env_str("HEADROOM_LOG_FILE", args.log_file)
         if args.log_file
         else os.environ.get("HEADROOM_LOG_FILE"),
-        log_full_messages=args.log_messages or _get_env_bool("HEADROOM_LOG_MESSAGES", False),
+        # Keep the fork's payload-logging setting as a compatibility switch for
+        # upstream's bounded/redacted message logger.
+        log_full_messages=(
+            args.log_messages
+            or _get_env_bool("HEADROOM_LOG_MESSAGES", False)
+            or _get_env_bool("HEADROOM_LOG_PAYLOADS", False)
+        ),
         code_aware_enabled=code_aware_enabled,
         disable_kompress=disable_kompress,
         disable_kompress_fallback=disable_kompress_fallback,

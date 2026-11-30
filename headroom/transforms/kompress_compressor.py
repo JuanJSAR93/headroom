@@ -1011,6 +1011,7 @@ def _load_kompress_onnx(
             tokenizer = _load_modernbert_tokenizer(AutoTokenizer, allow_download=allow_download)
 
         _kompress_cache[model_id] = (model, tokenizer, backend)
+        _record_kompress_activity()
         logger.info(
             "Kompress ONNX loaded: %s backend=%s total_ms=%.0f/%.0f stages_ms(wall/cpu): %s",
             model_id,
@@ -1196,6 +1197,7 @@ def _load_kompress_pytorch(
         _validate_pytorch_device(model, tokenizer, device)
 
         _kompress_cache[model_id] = (model, tokenizer, "pytorch")
+        _record_kompress_activity()
         logger.info("Kompress PyTorch loaded on %s (%s)", device, model_id)
         return model, tokenizer, "pytorch"
 
@@ -1248,6 +1250,7 @@ def _load_kompress(
     Models are cached by model_id — multiple models can coexist.
     """
     if model_id in _kompress_cache:
+        _record_kompress_activity()
         return _kompress_cache[model_id]
 
     backend = _selected_backend()
@@ -1313,12 +1316,84 @@ def _load_kompress(
     )
 
 
+_last_kompress_active_time: float = 0.0
+
+
+def _record_kompress_activity() -> None:
+    """Record that Kompress performed work or was accessed."""
+    global _last_kompress_active_time
+    _last_kompress_active_time = time.monotonic()
+
+
+def get_last_kompress_active_time() -> float:
+    """Return the monotonic timestamp of the last Kompress activity."""
+    return _last_kompress_active_time
+
+
+def check_kompress_idle_unload(idle_timeout_seconds: float) -> bool:
+    """Unload Kompress after it has been idle for the configured timeout."""
+    global _last_kompress_active_time
+    if idle_timeout_seconds <= 0:
+        return False
+    with _kompress_lock:
+        if not _kompress_cache or _last_kompress_active_time <= 0:
+            return False
+        elapsed = time.monotonic() - _last_kompress_active_time
+        if elapsed < idle_timeout_seconds:
+            return False
+        _last_kompress_active_time = 0.0
+
+    logger.info(
+        "Kompress idle for %.1fs (> %.1fs); unloading model from RAM ...",
+        elapsed,
+        idle_timeout_seconds,
+    )
+    unload_kompress_model()
+    return True
+
+
+def get_kompress_idle_status(idle_timeout_seconds: float = 0.0) -> dict[str, Any]:
+    """Return current Kompress memory and idle state without resetting its timer."""
+    with _kompress_lock:
+        is_loaded = bool(_kompress_cache)
+        last_active = _last_kompress_active_time
+
+    if not is_loaded:
+        return {
+            "loaded_in_ram": False,
+            "idle_timeout_seconds": idle_timeout_seconds,
+            "idle_seconds": None,
+            "remaining_seconds": None,
+            "status": "unloaded",
+        }
+
+    if last_active <= 0 or idle_timeout_seconds <= 0:
+        return {
+            "loaded_in_ram": True,
+            "idle_timeout_seconds": idle_timeout_seconds,
+            "idle_seconds": 0.0,
+            "remaining_seconds": None,
+            "status": "loaded_no_timeout",
+        }
+
+    idle_seconds = max(0.0, time.monotonic() - last_active)
+    remaining = max(0.0, idle_timeout_seconds - idle_seconds)
+    return {
+        "loaded_in_ram": True,
+        "idle_timeout_seconds": idle_timeout_seconds,
+        "idle_seconds": round(idle_seconds, 1),
+        "remaining_seconds": round(remaining, 1),
+        "status": "loaded_active" if remaining > 0 else "unloading",
+    }
+
+
 def unload_kompress_model(model_id: str | None = None) -> bool:
     """Unload Kompress model(s) to free memory.
 
     Args:
         model_id: Specific model to unload. If None, unloads all cached models.
     """
+    global _last_kompress_active_time
     with _kompress_lock:
         if model_id is not None:
             if model_id in _kompress_cache:
@@ -1329,6 +1404,8 @@ def unload_kompress_model(model_id: str | None = None) -> bool:
             _kompress_cache.clear()
         else:
             return False
+        if not _kompress_cache:
+            _last_kompress_active_time = 0.0
 
     try:
         import torch
@@ -1574,6 +1651,19 @@ def ensure_background_prefetch(model_id: str = HF_MODEL_ID) -> bool:
         _download_threads[model_id] = thread
         thread.start()
         return True
+
+
+def is_kompress_cached_locally(model_id: str = HF_MODEL_ID) -> bool:
+    """Return True when a usable Kompress model artifact is cached locally."""
+    if model_id in _kompress_cache:
+        return True
+    for filename in _onnx_filename_candidates():
+        try:
+            hf_hub_download_local_first(model_id, filename, allow_network=False)
+            return True
+        except Exception:
+            continue
+    return False
 
 
 def warm_kompress_model(
@@ -1906,12 +1996,10 @@ class KompressCompressor(Transform):
         return time.perf_counter() - started
 
     def is_ready(self) -> bool:
-        """True if the model is loaded so :meth:`compress` won't touch the network.
-
-        A plain cache-membership check — no lock, no I/O — safe to call on the
-        hot request path to decide whether to run the deep compressor or skip it.
-        """
-        return self.config.model_id in _kompress_cache
+        """True if the model is loaded in RAM or cached locally for loading."""
+        if self.config.model_id in _kompress_cache:
+            return True
+        return is_kompress_cached_locally(self.config.model_id)
 
     def ready_backend(self) -> str | None:
         """Return the cached backend without triggering a load."""
@@ -2253,6 +2341,7 @@ class KompressCompressor(Transform):
             # A real inference landed — clear the strike count so only CONSECUTIVE
             # failures can reach the latch.
             self._inference_failures = 0
+            _record_kompress_activity()
             return result
 
         except KompressModelNotCached:
@@ -2702,6 +2791,7 @@ class KompressCompressor(Transform):
                 inference_ms,
                 total_saved,
             )
+        _record_kompress_activity()
         return final
 
     def _should_batch_single_content(self, model: Any, backend: str) -> bool:
